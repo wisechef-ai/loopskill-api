@@ -39,7 +39,7 @@ nothing must never read as success:
 
 1. ``--execute`` with no ``--fleet``/``--host``/``--member`` target refuses.
    The no-target form is a read-only report; printing it under ``--execute``
-   is a dry run wearing an execute flag — the operator believes the
+   is a dry run wearing an execute flag — the human running it believes the
    classification landed and it silently did not. Measured before the guard:
    ``--execute`` alone left every identity ``unset`` and exited 0.
 2. ``--fleet X --synthetic true`` refuses unless the fleet carries owned-host
@@ -130,8 +130,8 @@ def _no_owned_host_evidence(db, fleet: Fleet) -> str | None:
       them (``wise-agents-supervision`` had 20,828).
 
     ``None`` means evidence was found, proceed. A string is the refusal reason
-    for the operator — this script is the setters' only caller, and a CLI
-    refuses loudly; it does not raise.
+    for the human running it — this script is the setters' only caller, and a
+    CLI refuses loudly; it does not raise.
     """
     if fleet.is_synthetic is True:
         return None
