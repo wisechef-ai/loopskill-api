@@ -18,6 +18,7 @@ passes / (total - unknown - stale). This is the data the trust ledger reads.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -71,6 +72,7 @@ def ingest_run(
     cost_usd: float | None = None,
     duration_seconds: int | None = None,
     detail: str | None = None,
+    started_at: datetime | None = None,
 ) -> IngestResult:
     """Ingest a loop run with honest dedup + stale-epoch flagging.
 
@@ -119,6 +121,17 @@ def ingest_run(
         is_synthetic=classify_run_synthetic(db, loop_slug=loop_slug, member_id=member_id),
         cost_usd=cost_usd,
         duration_seconds=duration_seconds,
+        # The fire-time FACT, when the producer knows it (scheduler-derived
+        # records carry the scheduler's last_run_at; the legacy path stores
+        # the same column). Ordering still reads server receipt time
+        # (created_at) + member_seq per the module docstring — this is the
+        # event's own timestamp, not a sequence axis. Nullable on purpose:
+        # a producer that cannot know the fire time omits it, and NULL stays
+        # distinguishable from a fabricated value. Found live 2026-12-01: the
+        # first registry row in prod had started_at NULL while the collector
+        # HAD sent it — this path dropped the one column the retention-era
+        # readers (gate queries, freshness predicates) key on.
+        started_at=started_at,
         detail=detail,
     )
     db.add(run)

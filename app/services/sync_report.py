@@ -361,6 +361,12 @@ def ingest_sync_report(
             member_seq=_to_int(lr.get("member_seq")),
             cost_usd=_to_float(lr.get("cost_usd")),
             duration_seconds=_to_int(lr.get("duration_seconds")),
+            # The scheduler-derived producer sends the scheduler's last_run_at
+            # here (same contract as the legacy path). The first live registry
+            # row (2026-12-01 06:30 tick) landed with started_at NULL because
+            # this call dropped it — the fire time then existed only inside
+            # the tick_id string, invisible to started_at readers.
+            started_at=_parse_dt(lr.get("started_at")),
             detail=_truncate(lr.get("detail")),
         )
         if res.deduped:

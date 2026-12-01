@@ -202,7 +202,7 @@ loop's success check under enforced bounds and hands you a verdict.
 
 ## What's actually in this codebase (and the honest answer to "why so big")
 
-353 app Python files, 87,815 lines of app code, 123 Alembic migrations,
+353 app Python files, 87,834 lines of app code, 123 Alembic migrations,
 536 test files (clean-checkout counts), **2 GitHub stars, 0 forks** (measured 2026-08-21 via `gh
 repo view wisechef-ai/loopskill-api --json stargazerCount,forkCount`).
 
