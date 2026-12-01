@@ -171,6 +171,20 @@ def loopskill_publish_request(
 
     if not rl.allowed:
         if rl.deduped:
+            if not rl.issue_url:
+                # t_8f172d29: de-silence the known limitation. skill_publish_
+                # requests rows carry an issue_url but no signature column
+                # (the dedup sig includes the caller's identity, which is not
+                # stored), so the replay link cannot be resolved from the DB
+                # the way feedback/recipify/federation can. Log the loss
+                # instead of answering an empty link silently.
+                logger.warning(
+                    "publish-request dedup replay without issue_url: slug=%s sig=%s — the "
+                    "in-process dict lost the link (restart or multi-worker) and the "
+                    "publish-request table has no signature column to resolve it from",
+                    slug,
+                    sig[:12],
+                )
             return {
                 "status": "pending_review",
                 "slug": slug,

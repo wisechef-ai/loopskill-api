@@ -4,6 +4,35 @@ All notable changes to recipes-api are documented here. Format loosely follows [
 
 ## [Unreleased]
 
+### Fixed
+
+- **Feedback dedup replay links are resolved from the DB, not the in-process
+  dict** (`t_8f172d29`, 2026-12-01). The dedup replay ("already reported →
+  here is your issue URL") used to read `feedback_ratelimit`'s in-process
+  dict, which is only correct while exactly one uvicorn worker serves every
+  hit. On main it was worse: in the default dispatch path the GitHub
+  workflow PATCHes the real issue URL into the DB row
+  (`PATCH /api/internal/{table}/{id}/issue-url`) and nothing ever wrote it
+  back to the dict, so a repeat reporter got `"already reported"` with an
+  EMPTY link even single-worker; above one worker (or after any restart) the
+  dict misses entirely and the repeat was silently filed as a brand-new
+  duplicate GitHub issue. New `app/feedback_dedup.py::resolve_replay`
+  resolves the link from `feedback_submissions` / `recipify_requests` /
+  `federation_registry_proposals` (the tables the PATCH handler writes and
+  `GET /api/feedback/{id}` polls — 12/12 filed rows carried their URL,
+  verified 2026-12-01), with the dict kept only as a fallback. It also
+  anchors the dedup HIT durably: a same-signature row inside the 7d window
+  whose dispatch did not fail (`feedback_status != 'failed'`) replays
+  instead of double-filing, for repeats that land on another worker or
+  after a restart. Dedup replays now hand back the original row's id so a
+  still-pending URL can be polled. Federation's dedupe branch prefers the
+  real DB URL over the `"proposal:{id}"` pseudo-link. `skill-error` and
+  `publish-request` replays cannot be DB-backed (no `issue_url` column /
+  no `signature` column), so their empty replays now LOG the limitation
+  instead of failing silently. Volume windows (per-tool/cross-tool/loop)
+  remain per-process by design — see the updated `feedback_ratelimit`
+  docstring.
+
 ### Removed
 
 - **Fleet sync-report skill-error rail retired** (`t_a7ebcc96`, 2026-11-16).

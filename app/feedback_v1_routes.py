@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app import feedback_ratelimit, github_dispatch
 from app.database import get_db
+from app.feedback_dedup import resolve_replay
 from app.models import FeedbackSubmission, RecipifyRequest
 from app.tombstone import tombstoned  # moneypath-C: 0-use public surfaces (routes kept)
 
@@ -132,10 +133,24 @@ def post_recipify_request(
 
     if not rl.allowed:
         if rl.deduped:
+            # t_8f172d29: same defect class as post_feedback — resolve the
+            # replay link from the DB row (the PATCH handler's write), not the
+            # in-process dict. See post_feedback for the full rationale.
+            replay = resolve_replay(db, RecipifyRequest, sig)
+            issue_url = (replay.issue_url if replay else "") or rl.issue_url
+            if not issue_url:
+                logger.warning(
+                    "recipify-request dedup replay without issue_url: sig=%s row=%s — "
+                    "original dispatch pending or its URL never landed; poll "
+                    "GET /api/feedback/%s",
+                    sig[:12],
+                    (replay.row_id if replay else "unknown"),
+                    (replay.row_id if replay else "unknown"),
+                )
             return RecipifyRequestOut(
                 ok=True,
-                id="",
-                issue_url=rl.issue_url,
+                id=replay.row_id if replay else "",
+                issue_url=issue_url,
                 deduped=True,
             )
         if rl.loop_block:
@@ -153,6 +168,22 @@ def post_recipify_request(
                 "force_available": rl.force_available,
                 "last_submissions": rl.last_submissions,
             },
+        )
+
+    # t_8f172d29 durable dedup — see post_feedback for the full rationale.
+    durable = resolve_replay(db, RecipifyRequest, sig, skip_failed=True)
+    if durable is not None:
+        logger.info(
+            "recipify-request durable dedup hit: sig=%s row=%s url=%s (dict missed — other worker or restart)",
+            sig[:12],
+            durable.row_id,
+            durable.issue_url or "<pending>",
+        )
+        return RecipifyRequestOut(
+            ok=True,
+            id=durable.row_id,
+            issue_url=durable.issue_url,
+            deduped=True,
         )
 
     # Persist (durable write first)
@@ -215,10 +246,24 @@ def post_feedback(
 
     if not rl.allowed:
         if rl.deduped:
+            # t_8f172d29: the dict link is only correct single-worker, and in
+            # the async dispatch path it is empty even then (the workflow
+            # PATCHes the URL into the DB row, never the dict). Resolve the
+            # replay link from the DB; keep the dict value only as a fallback.
+            replay = resolve_replay(db, FeedbackSubmission, sig)
+            issue_url = (replay.issue_url if replay else "") or rl.issue_url
+            if not issue_url:
+                logger.warning(
+                    "feedback dedup replay without issue_url: sig=%s row=%s — original "
+                    "dispatch pending or its URL never landed; poll GET /api/feedback/%s",
+                    sig[:12],
+                    (replay.row_id if replay else "unknown"),
+                    (replay.row_id if replay else "unknown"),
+                )
             return FeedbackOut(
                 ok=True,
-                id="",
-                issue_url=rl.issue_url,
+                id=replay.row_id if replay else "",
+                issue_url=issue_url,
                 deduped=True,
             )
         if rl.loop_block:
@@ -236,6 +281,29 @@ def post_feedback(
                 "force_available": rl.force_available,
                 "last_submissions": rl.last_submissions,
             },
+        )
+
+    # t_8f172d29 durable dedup: the in-process dict above only sees hits
+    # recorded by THIS process. A repeat that lands on another uvicorn worker
+    # (or after any restart) would otherwise be filed as a brand-new GitHub
+    # issue. The DB row is the durable anchor: a same-signature row inside the
+    # 7d window whose dispatch did not fail replays the filed issue instead of
+    # double-filing. Note the hit still counts toward the loop/per-tool/
+    # cross-tool windows (check_and_record already recorded it), so durable
+    # repeats are not free the way dict-deduped ones are.
+    durable = resolve_replay(db, FeedbackSubmission, sig, skip_failed=True)
+    if durable is not None:
+        logger.info(
+            "feedback durable dedup hit: sig=%s row=%s url=%s (dict missed — other worker or restart)",
+            sig[:12],
+            durable.row_id,
+            durable.issue_url or "<pending>",
+        )
+        return FeedbackOut(
+            ok=True,
+            id=durable.row_id,
+            issue_url=durable.issue_url,
+            deduped=True,
         )
 
     # Persist

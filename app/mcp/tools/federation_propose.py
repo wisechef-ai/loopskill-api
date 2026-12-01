@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app import feedback_ratelimit, github_dispatch
 from app.auth_ctx import AuthContext
+from app.feedback_dedup import resolve_replay
 from app.mcp.tools.fleet_write import _NOT_HANDLED
 from app.models import FederationRegistryProposal
 from app.services.federation_propose import preflight_repo, repo_url_problem
@@ -149,14 +150,28 @@ def loopskill_propose_registry(
             # is self-contradictory. A dedupe hit can only honestly claim a
             # pending review if the ORIGINAL submission actually dispatched —
             # which is exactly what a cached issue_url proves.
-            deduped_channel_open = bool(rl.issue_url)
+            #
+            # t_8f172d29: prefer the DB row's real issue_url (PATCHed back by
+            # the workflow) over the dict value. The dict fallback keeps the
+            # "proposal:{id}" pseudo-link, which still proves a dispatch
+            # happened when the PATCH has not landed yet.
+            replay = resolve_replay(db, FederationRegistryProposal, sig)
+            issue_url = (replay.issue_url if replay else "") or rl.issue_url
+            deduped_channel_open = bool(issue_url)
+            if not issue_url:
+                logger.warning(
+                    "federation dedup replay without issue_url: sig=%s row=%s — the original "
+                    "proposal's dispatch never opened a review channel",
+                    sig[:12],
+                    (replay.row_id if replay else "unknown"),
+                )
             return {
                 "ok": True,
-                "proposal_id": "",
+                "proposal_id": replay.row_id if replay else "",
                 "repo_slug": repo_slug,
                 "status": "pending_review" if deduped_channel_open else "recorded_not_dispatched",
                 "review_channel_open": deduped_channel_open,
-                "issue_url": rl.issue_url,
+                "issue_url": issue_url,
                 "preflight": preflight.to_dict(),
                 "deduped": True,
             }
