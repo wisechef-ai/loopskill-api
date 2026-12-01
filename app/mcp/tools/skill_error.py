@@ -113,6 +113,19 @@ def loopskill_report_skill_error(
 
     if not rl.allowed:
         if rl.deduped:
+            if not rl.issue_url:
+                # t_8f172d29: de-silence the known limitation. The replay link
+                # comes from the in-process dict, which loses it on restart or
+                # across uvicorn workers — and unlike feedback_submissions /
+                # recipify_requests, incident_reports carries no issue_url
+                # column, so there is no DB to resolve it from. Say so loudly
+                # instead of answering an empty link silently.
+                logger.warning(
+                    "skill-error dedup replay without issue_url: sig=%s — the in-process "
+                    "dict lost the link (restart or multi-worker) and incident rows carry "
+                    "no issue_url column, so the reporter cannot be handed the filed link",
+                    composite_sig[:12],
+                )
             return {
                 "ok": True,
                 "id": "",

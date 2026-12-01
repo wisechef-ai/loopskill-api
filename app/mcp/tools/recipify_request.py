@@ -13,6 +13,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from app import feedback_ratelimit, github_dispatch
+from app.feedback_dedup import resolve_replay
 from app.models import RecipifyRequest
 
 logger = logging.getLogger(__name__)
@@ -54,10 +55,24 @@ def loopskill_request_skill(
 
     if not rl.allowed:
         if rl.deduped:
+            # t_8f172d29: resolve the replay link from the DB row (the PATCH
+            # handler's write), not the in-process dict — see
+            # app/feedback_dedup.py.
+            replay = resolve_replay(db, RecipifyRequest, sig)
+            issue_url = (replay.issue_url if replay else "") or rl.issue_url
+            if not issue_url:
+                logger.warning(
+                    "recipify-request (mcp) dedup replay without issue_url: sig=%s row=%s — "
+                    "original dispatch pending or its URL never landed; poll "
+                    "GET /api/feedback/%s",
+                    sig[:12],
+                    (replay.row_id if replay else "unknown"),
+                    (replay.row_id if replay else "unknown"),
+                )
             return {
                 "ok": True,
-                "id": "",
-                "issue_url": rl.issue_url,
+                "id": replay.row_id if replay else "",
+                "issue_url": issue_url,
                 "deduped": True,
             }
         if rl.loop_block:
@@ -70,6 +85,25 @@ def loopskill_request_skill(
             "ok": False,
             "error": "rate_limit_exceeded",
             "force_available": rl.force_available,
+        }
+
+    # t_8f172d29 durable dedup: the in-process dict only sees hits recorded by
+    # THIS process — a repeat from another worker (or after a restart) would
+    # otherwise double-file. The DB row is the durable anchor. See
+    # app/feedback_dedup.py.
+    durable = resolve_replay(db, RecipifyRequest, sig, skip_failed=True)
+    if durable is not None:
+        logger.info(
+            "recipify-request (mcp) durable dedup hit: sig=%s row=%s url=%s (dict missed — other worker or restart)",
+            sig[:12],
+            durable.row_id,
+            durable.issue_url or "<pending>",
+        )
+        return {
+            "ok": True,
+            "id": durable.row_id,
+            "issue_url": durable.issue_url,
+            "deduped": True,
         }
 
     row = RecipifyRequest(

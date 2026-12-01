@@ -9,6 +9,10 @@ Windows (all enforced; any one fail -> block):
 
 Identity = api_key_id from middleware; fallback: agent_id; then peer IP.
 All state is in-process (no Redis). Production should swap to a shared backend.
+EXCEPTION (t_8f172d29): dedup REPLAY LINKS are resolved from the DB by the
+callers via app.feedback_dedup.resolve_replay, so the replayed issue_url
+survives restarts and multi-worker deployments. The dedup hit itself and all
+volume windows above stay per-process (an N-worker deploy multiplies them).
 """
 
 from __future__ import annotations

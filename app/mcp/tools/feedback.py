@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app import feedback_ratelimit, github_dispatch
 from app.auth_ctx import AuthContext
+from app.feedback_dedup import resolve_replay
 from app.models import FeedbackSubmission
 
 logger = logging.getLogger(__name__)
@@ -109,10 +110,24 @@ def loopskill_feedback(
 
     if not rl.allowed:
         if rl.deduped:
+            # t_8f172d29: resolve the replay link from the DB row (the PATCH
+            # handler's write), not the in-process dict — see
+            # app/feedback_dedup.py for why the dict link is wrong.
+            replay = resolve_replay(db, FeedbackSubmission, sig)
+            issue_url = (replay.issue_url if replay else "") or rl.issue_url
+            if not issue_url:
+                logger.warning(
+                    "feedback (mcp) dedup replay without issue_url: sig=%s row=%s — "
+                    "original dispatch pending or its URL never landed; poll "
+                    "GET /api/feedback/%s",
+                    sig[:12],
+                    (replay.row_id if replay else "unknown"),
+                    (replay.row_id if replay else "unknown"),
+                )
             return {
                 "ok": True,
-                "id": "",
-                "issue_url": rl.issue_url,
+                "id": replay.row_id if replay else "",
+                "issue_url": issue_url,
                 "deduped": True,
                 "last_submissions": [],
                 "force_available": False,
@@ -129,6 +144,27 @@ def loopskill_feedback(
             "error": "rate_limit_exceeded",
             "force_available": rl.force_available,
             "last_submissions": rl.last_submissions,
+        }
+
+    # t_8f172d29 durable dedup: the in-process dict only sees hits recorded by
+    # THIS process. A repeat landing on another uvicorn worker (or after any
+    # restart) would otherwise be filed as a brand-new GitHub issue; the DB row
+    # is the durable anchor. See app/feedback_dedup.py.
+    durable = resolve_replay(db, FeedbackSubmission, sig, skip_failed=True)
+    if durable is not None:
+        logger.info(
+            "feedback (mcp) durable dedup hit: sig=%s row=%s url=%s (dict missed — other worker or restart)",
+            sig[:12],
+            durable.row_id,
+            durable.issue_url or "<pending>",
+        )
+        return {
+            "ok": True,
+            "id": durable.row_id,
+            "issue_url": durable.issue_url,
+            "deduped": True,
+            "last_submissions": [],
+            "force_available": False,
         }
 
     row = FeedbackSubmission(
