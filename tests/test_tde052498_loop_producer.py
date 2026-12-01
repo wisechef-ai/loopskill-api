@@ -421,6 +421,66 @@ class TestRegistryRouting:
         assert recorded["loop_runs_registry_new"] == 1
         assert recorded["loop_runs_registry_deduped"] == 0
 
+    def test_registry_row_carries_the_fire_time(self, db_session):
+        """The scheduler-derived producer sends the fire time (the scheduler's
+        ``last_run_at``) on the record — the same column the legacy path
+        stores. The first live registry row (2026-12-01, 06:30 tick) landed
+        with ``started_at`` NULL while the collector HAD sent it: the fire
+        time then existed only inside the tick_id string, invisible to every
+        ``started_at`` reader (gate queries, freshness predicates, the
+        max(started_at) rollups quote)."""
+        from datetime import UTC, datetime
+
+        member, _ = _mk_member(db_session)
+        ingest_sync_report(
+            db_session,
+            member,
+            {
+                "loop_runs": [
+                    {
+                        "loop_slug": "cron-watchdog",
+                        "outcome": "pass",
+                        "tick_id": "cron-watchdog@2026-12-01T06:30:00+00:00",
+                        "attempt": 0,
+                        "placement_epoch": 2,
+                        "started_at": "2026-12-01T06:31:49.323943+00:00",
+                    }
+                ]
+            },
+        )
+
+        rows = _rows(db_session, member.id)
+        assert len(rows) == 1
+        got = rows[0].started_at
+        assert got is not None, "the registry path dropped the fire time the producer sent"
+        expected = datetime(2026, 12, 1, 6, 31, 49, 323943, tzinfo=UTC)
+        # Compare wall-clock values: SQLite round-trips may shed tzinfo while
+        # Postgres keeps it — the fact under test is the instant, not the form.
+        assert got.replace(tzinfo=None) == expected.replace(tzinfo=None)
+
+    def test_registry_row_without_a_fire_time_stays_null(self, db_session):
+        """A producer that cannot know the fire time omits the field — the
+        row must stay NULL (honest absence), never silently inherit the
+        server's receipt time as if it were the event's own time."""
+        member, _ = _mk_member(db_session)
+        ingest_sync_report(
+            db_session,
+            member,
+            {
+                "loop_runs": [
+                    {
+                        "loop_slug": "cron-watchdog",
+                        "outcome": "pass",
+                        "tick_id": "cron-watchdog@2026-12-01T07:00:00+00:00",
+                        "attempt": 0,
+                        "placement_epoch": 2,
+                    }
+                ]
+            },
+        )
+
+        assert _rows(db_session, member.id)[0].started_at is None
+
     def test_duplicate_delivery_is_refused_and_says_so(self, db_session):
         payload = {
             "loop_runs": [
