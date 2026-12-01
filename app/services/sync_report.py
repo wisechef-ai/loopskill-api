@@ -17,16 +17,34 @@ produces cannot fill a table no matter how healthy the ingest is.
 
 The request field is still ACCEPTED (ignored) for wire compatibility; see
 app/sync_report_routes.py. Skill errors agents actually report are IncidentReport
-rows — POST /api/v1/skill-error, POST /api/feedback/incident, MCP
-loopskill_report_skill_error.
+rows written by POST /api/v1/skill-error or MCP loopskill_report_skill_error —
+i.e. rows matching IncidentReport.skill_error_rows(). Do NOT read "IncidentReport"
+as one population when counting them: POST /api/feedback/incident writes the SAME
+table with report_type='incident', and those are crash reports of LoopSkill's own
+tooling, not skill errors (t_0111f6c4, 2026-11-16; see the IncidentReport class
+docstring).
+
+LIVENESS WRITER (t_5734546c, 2026-11-27): ingest_sync_report also stamps
+fleet_member_liveness.last_ping_at — the member's operational ping. That column
+previously had one writer, the owner-gated loopskill_ping MCP tool, which no
+client calls: prod sat at 2026-07-16 for all three live members while this
+endpoint proved them alive every cycle. Same diagnosis as the skill_errors
+retirement above, opposite verdict — there the writer read a key no client ever
+built, so the rail was dead end-to-end; here the producer already exists, is
+member-key authenticated, and fires every cycle, so the honest fix is to route
+the ping where the life already flows. provides{} stays owner-authoritative
+(loopskill_ping); see _stamp_member_liveness.
 
 Key functions:
   - ingest_sync_report: caps, truncation, inserts. Returns (recorded, truncated).
     Entries carrying a ``tick_id`` are routed through the Phase-D run registry
     (app/services/run_registry.py) instead of being inserted blind — see
     t_de052498 below.
-  - rollup_loop_runs: idempotent daily UPSERT from raw LoopRun rows.
-  - prune_raw: deletes LoopRun + CronHealthSnapshot past retention (30d).
+  - rollup_loop_runs: idempotent, NON-destructive daily aggregate from raw rows.
+  - prune_raw: deletes LoopRun + CronHealthSnapshot past retention (30d). Mechanism
+    only — see its docstring for why nothing in ``app/`` may call it directly.
+  - uncovered_day_groups: the prune's precondition (rollup must exist per day-group).
+  - raw_counts_before: read-only preview of what a prune at this cutoff removes.
   - cost_per_accepted_change: query helper reading rollups.
 
 RETIRED? NO — t_de052498 (2026-11-16) chose the opposite of the
@@ -49,12 +67,21 @@ prompt-driven emitter can only report what the agent decides to say, and a
 crashed loop says nothing — which is indistinguishable from "never scheduled",
 the exact FAILING-vs-OVERDUE ambiguity app/services/loop_convergence.py exists
 to resolve.
+
+RETENTION IS SCHEDULED, NOT ASSUMED (t_28f34a8a, 2026-11-16). This module's prose
+says raw rows are pruned at 30d and the rollup docstrings lean on that ("carried
+onto the rollup because raw rows are pruned at 30d"). In prod it had never been
+true: 137 days of raw ``loop_runs`` + ``cron_health_snapshots`` were on disk and
+``loop_run_daily_rollups`` held 2 rows for 46 raw day-groups. A retention window
+nobody schedules is a promise with no implementation, so the schedule now lives in
+one place — ``app/crons/sync_report_pruner.py`` (+ ``deploy/crontab.sync-report-retention``)
+— and the prune refuses to run without rollup coverage.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -64,6 +91,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     CronHealthSnapshot,
     FleetMember,
+    FleetMemberLiveness,
     LoopRun,
     LoopRunDailyRollup,
     MemberLockfileSnapshot,
@@ -147,8 +175,47 @@ MAX_LOCKFILE_SKILLS = 500  # feat/fleet-console-state — cap per snapshot
 # Server-side body cap (checked in the route handler before JSON parse).
 MAX_BODY_BYTES = 256 * 1024  # 256 KB
 
-# Retention window for raw telemetry rows.
-DEFAULT_RETENTION_DAYS = 30
+# t_5734546c (2026-11-27): the collector's cadence — the deployed crontab runs
+# loopskill-collect-reports.py every 30 minutes, so a liveness row created by a
+# sync-report (rather than by an owner ping) declares this interval. The
+# stale-member alert flags at STALE_MULTIPLE (3x) of the declared interval; at
+# the model default (300s) a */30 collector would read as stale 15 minutes
+# into every cycle. 1800s x 3 = 90 min tolerates two missed cycles, matching
+# the alert's stated intent (stale_member_alert.py).
+SYNC_REPORT_RECONCILE_INTERVAL_SECONDS = 1800
+
+
+def _stamp_member_liveness(db: Session, member: FleetMember, now: datetime) -> str:
+    """Upsert the member's operational ping — an accepted sync-report IS one.
+
+    t_5734546c: ``fleet_member_liveness.last_ping_at`` previously had exactly
+    one writer — the owner-gated ``loopskill_ping`` MCP tool, which no client
+    calls — so the column sat at 2026-07-16 while THIS path proved the members
+    alive every cycle (``fleet_members.updated_at`` stayed current). The
+    sync-report POST is member-key authenticated and fires on every collector
+    cycle, which makes it the natural writer; no client change is required.
+
+    Creation stamps ``reconcile_interval_seconds`` with the collector cadence
+    so the stale-member alert's 3x threshold is honest for */30 members. The
+    owner's ``provides{}`` advertisement and any owner-declared interval are
+    NEVER touched here: an ingest must not fabricate capabilities, and the
+    owner ping stays authoritative for both.
+
+    Returns ``"created"`` or ``"refreshed"`` so the ack can report the ping
+    honestly instead of asserting a constant the write path cannot falsify.
+    """
+    row = db.query(FleetMemberLiveness).filter(FleetMemberLiveness.member_id == member.id).first()
+    if row is None:
+        db.add(
+            FleetMemberLiveness(
+                member_id=member.id,
+                last_ping_at=now,
+                reconcile_interval_seconds=SYNC_REPORT_RECONCILE_INTERVAL_SECONDS,
+            )
+        )
+        return "created"
+    row.last_ping_at = now
+    return "refreshed"
 
 
 def _truncate(value: str | None, limit: int = MAX_FIELD_LEN) -> str | None:
@@ -189,11 +256,13 @@ def ingest_sync_report(
     db: Session,
     member: FleetMember,
     payload: dict[str, Any],
-) -> tuple[dict[str, int | bool], dict[str, int]]:
+) -> tuple[dict[str, int | bool | str], dict[str, int]]:
     """Ingest one batched sync-report payload.
 
     Applies caps + truncation, inserts rows, bumps FleetMember.updated_at
-    as the liveness marker. lockfile_state is NOT stored as rows (D9).
+    as the liveness marker, and stamps the member's operational ping in
+    fleet_member_liveness (t_5734546c — an accepted report IS a ping).
+    lockfile_state is NOT stored as rows (D9).
 
     Returns:
         (recorded, truncated) where recorded has the counts and truncated
@@ -377,8 +446,13 @@ def ingest_sync_report(
 
     # Bump FleetMember.updated_at as the liveness marker (drift computation
     # stays in the reconcile endpoint; the snapshot above is the console's
-    # actual-state read surface).
+    # actual-state read surface)…
     member.updated_at = now
+    # …and stamp the operational ping (t_5734546c): an accepted sync-report
+    # is itself proof of life, so fleet_member_liveness.last_ping_at now
+    # carries the same instant — the writer that was missing is the one the
+    # collector already makes on every cycle. Same transaction, same commit.
+    ping_result = _stamp_member_liveness(db, member, now)
 
     db.commit()
 
@@ -398,7 +472,7 @@ def ingest_sync_report(
     # observable instead: a client that starts sending the field sees its own
     # payload counted and dropped, rather than a silent success.
     _se_arrived = payload.get("skill_errors")
-    recorded: dict[str, int | bool] = {
+    recorded: dict[str, int | bool | str] = {
         "loop_runs": ingested.total,
         "loop_runs_synthetic": ingested.synthetic,
         "loop_runs_external": ingested.external,
@@ -412,114 +486,31 @@ def ingest_sync_report(
         "skill_errors_ignored": len(_se_arrived) if isinstance(_se_arrived, list) else 0,
         "cron_health": cron_stored,
         "lockfile_state": lockfile_stored,
+        # t_5734546c: derived from the actual write ("created" | "refreshed"),
+        # never a constant — an ack key the write path cannot falsify is the
+        # same lie class the old skill_errors count was.
+        "member_ping": ping_result,
     }
     return recorded, truncated
 
 
-def utc_today() -> date:
-    """The current day on the rollup's clock.
-
-    Rollup buckets are UTC days (``day_start`` below is midnight UTC), so the
-    default day must be read on the SAME clock. ``date.today()`` is the host's
-    local date: on a non-UTC host it names a different day for up to the UTC
-    offset's worth of hours each night (00:00-02:00 under CEST), and a default
-    rollup then aggregates a window that holds none of the day's runs.
-    """
-    return datetime.now(UTC).date()
-
-
-def rollup_loop_runs(db: Session, day: date | None = None) -> int:
-    """Aggregate all LoopRun rows for ``day`` into LoopRunDailyRollup.
-
-    Idempotent: re-running for the same day produces the same aggregates.
-    Uses delete-then-insert in SQLite (test path); the unique constraint
-    ensures correctness on Postgres via ON CONFLICT when available.
-
-    Returns the number of rollup rows written.
-    """
-    if day is None:
-        day = utc_today()
-
-    # Find all distinct (fleet_id, member_id, loop_slug) groups for this day.
-    # We compute the date from LoopRun.created_at (timezone-aware).
-    day_start = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
-    day_end = day_start + timedelta(days=1)
-
-    # Delete existing rollups for this day so re-insertion is idempotent.
-    db.query(LoopRunDailyRollup).filter(LoopRunDailyRollup.day == day).delete()
-
-    # Aggregate from raw rows — load grouped rows, then iterate to compute
-    # all aggregates per (fleet, member, loop_slug).
-    groups = (
-        db.query(LoopRun.fleet_id, LoopRun.member_id, LoopRun.loop_slug)
-        .filter(LoopRun.created_at >= day_start, LoopRun.created_at < day_end)
-        .group_by(LoopRun.fleet_id, LoopRun.member_id, LoopRun.loop_slug)
-        .all()
-    )
-
-    count = 0
-    for fleet_id, member_id, loop_slug in groups:
-        # Compute successes/failures/cost/duration in a second pass for this group.
-        group_rows = (
-            db.query(LoopRun)
-            .filter(
-                LoopRun.fleet_id == fleet_id,
-                LoopRun.member_id == member_id,
-                LoopRun.loop_slug == loop_slug,
-                LoopRun.created_at >= day_start,
-                LoopRun.created_at < day_end,
-            )
-            .all()
-        )
-        successes = sum(1 for r in group_rows if r.outcome in ("success", "budget_stop", "max_turns_stop"))
-        failures = sum(1 for r in group_rows if r.outcome == "failure")
-        # mesh_0408 W4: carried onto the rollup because raw rows are pruned at
-        # 30d — without it, every adoption number older than a month would
-        # silently re-merge our own beacon back into the total.
-        synthetic = sum(1 for r in group_rows if r.is_synthetic)
-        accepted_changes = sum(1 for r in group_rows if r.accepted_change)
-        cost_total = sum(float(r.cost_usd or 0) for r in group_rows)
-        duration_total = sum(r.duration_seconds or 0 for r in group_rows)
-
-        db.add(
-            LoopRunDailyRollup(
-                fleet_id=fleet_id,
-                member_id=member_id,
-                loop_slug=loop_slug,
-                day=day,
-                runs=len(group_rows),
-                synthetic_runs=synthetic,
-                successes=successes,
-                failures=failures,
-                accepted_changes=accepted_changes,
-                cost_usd_total=round(cost_total, 4) if cost_total else None,
-                duration_seconds_total=duration_total or None,
-            )
-        )
-        count += 1
-
-    db.commit()
-    return count
-
-
-def prune_raw(db: Session, older_than_days: int = DEFAULT_RETENTION_DAYS) -> dict[str, int]:
-    """Delete LoopRun + CronHealthSnapshot rows past retention.
-
-    NEVER touches rollups. Returns counts of deleted rows per table.
-    """
-    cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
-
-    loop_run_count = db.query(LoopRun).filter(LoopRun.created_at < cutoff).delete()
-    cron_count = db.query(CronHealthSnapshot).filter(CronHealthSnapshot.created_at < cutoff).delete()
-    db.commit()
-
-    logger.info(
-        "sync-report prune: deleted %d loop_runs, %d cron_health_snapshots (older than %d days)",
-        loop_run_count,
-        cron_count,
-        older_than_days,
-    )
-    return {"loop_runs": loop_run_count, "cron_health_snapshots": cron_count}
+# ── Retention / lifecycle API ──────────────────────────────────────────────
+# Split into app/services/sync_report_retention.py (600-line module gate). The
+# re-export is load-bearing: app/admin_routes.py, scripts and
+# tests/test_activate0701_sync_report.py import these names from here, and
+# test_activate0701 monkeypatches them as attributes OF THIS MODULE.
+from app.services.sync_report_retention import (  # noqa: F401
+    DEFAULT_RETENTION_DAYS,
+    MAX_ROLLUP_SCAN_DAYS,
+    days_with_raw_rows,
+    prune_raw,
+    raw_counts_before,
+    raw_day_groups,
+    retention_cutoff,
+    rollup_loop_runs,
+    uncovered_day_groups,
+    utc_today,
+)
 
 
 def cost_per_accepted_change(

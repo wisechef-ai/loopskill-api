@@ -1,10 +1,47 @@
-"""B.6 — `recipes-patch-drafter` cron (every 6h).
+"""B.6 — the LLM patch drafter (intent: every 6h). NOT WIRED: prerequisites absent.
+
+FOR NOW THIS JOB HAS NO SCHEDULE — and that is a measured decision, not an
+oversight (t_f1867996). It shipped with two systemd unit files
+under ``deploy/`` citing "every 6 hours"; they were never installed
+(``systemctl list-timers`` on wisechef-hq lists zero loopskill/recipes units,
+and the unit started ``/srv/recipes-api/.venv/bin/python``, a prefix that does
+not exist there), so
+this module has never run in prod: measured 2026-11-16, ``patch_candidates``
+held 0 rows, no row ever had a ``proposal_path``, and neither proposal
+directory existed on the host. The units are deleted in this commit.
+
+It is deliberately NOT moved onto the ``wisechef`` crontab the way
+``stripe_event_pruner`` / ``fleet_ping_pruner`` / ``incident_clustering`` were,
+because every one of its hard dependencies is missing on wisechef-hq (measured
+2026-11-16). Installing it today would buy a cron that exits 1 every six hours:
+
+| dependency | required | state on wisechef-hq |
+|---|---|---|
+| litellm proxy | ``http://localhost:4000/v1/chat/completions`` | nothing listening on :4000 (`ss -ltn` → 0, ``curl`` → 000), no litellm container in ``docker ps`` |
+| ``WR_LITELLM_MASTER_KEY`` | non-empty env | absent from ``~/loopskill-api/.env`` → ``run_once`` raises ``RuntimeError("WR_LITELLM_MASTER_KEY missing")`` |
+| proposal dir | one writable dir | neither ``~/obsidian-vault/proposals`` nor ``/var/lib/recipes/proposals`` exists |
+| work | ``patch_candidates`` rows with ``status='pending'`` | 0 rows in the table (and the upstream ``incident_clustering`` cron that minted them was itself dead until t_f1867996) |
+
+To wire it properly: stand up the proxy + key, create the proposal dir, confirm
+``incident_clustering`` is producing candidates, then add ``CRONTAB_LINE`` here
+plus ``deploy/crontab.patch-drafter`` and a predicate in ``~/.hermes/goals/`` —
+same shape as the three wired jobs, and the structural test in
+``tests/test_crons_wiring.py`` will fail if a schedule is ever added without
+that shape. An honest ``NOT WIRED`` beats a unit file that lies.
+
+Run manually: ``python -m app.crons.patch_drafter``.
 
 For each `patch_candidates` row with status='pending':
 
   1. Pulls the latest skill source (tarball or extracted dir) via
      `app.publisher_routes` storage path.
-  2. Pulls top 3 incident reports for that signature (most recent).
+  2. Pulls top 3 incident reports for that signature (most recent), restricted
+     to skill-error provenance via ``IncidentReport.skill_error_rows()`` — the
+     same predicate `incident_clustering` uses, and it must stay the same one.
+     Crash reports (``POST /api/feedback/incident``) are LoopSkill's own tooling
+     crashing; their stack/command describe this repo, not the creator's skill,
+     and feeding them to a model asked to patch the skill produces a confident
+     patch against the wrong codebase. See `_top_reports`.
   3. Calls Haiku 4.5 through the local litellm proxy (http://localhost:4000)
      with master key from env `WR_LITELLM_MASTER_KEY`.
   4. Output MUST be a unified-diff patch + a runnable regression test.
@@ -15,8 +52,6 @@ For each `patch_candidates` row with status='pending':
      falling back to:
        /var/lib/recipes/proposals/<skill-slug>-<sig>.md
      The path is recorded in patch_candidates.proposal_path.
-
-Run as `python -m app.crons.patch_drafter`.
 """
 
 from __future__ import annotations
@@ -143,11 +178,37 @@ def _latest_version(db: Session, skill_id: Any) -> SkillVersion | None:
 
 
 def _top_reports(db: Session, skill_id: Any, signature: str, limit: int = 3) -> list[IncidentReport]:
+    """Three most-recent DRAFTING-EVIDENCE rows for this (skill, signature).
+
+    Skill-error provenance only, via the same predicate ``incident_clustering``
+    uses — the two MUST stay identical. They read the same ``(skill_id,
+    error_signature)`` pair, and any asymmetry between them is a bug in one
+    direction or the other:
+
+      * clustering filtered, drafter not → a candidate legitimately earned by 3
+        agents' skill errors gets its prompt built from the 3 most-recent rows
+        for that signature, which may be crash reports. The LLM is handed
+        LoopSkill's own stack trace and asked for a patch to the creator's
+        skill — and ``parse_draft`` only checks that the reply *looks* like a
+        diff plus a test, so a confident wrong patch passes the draft gate and
+        advances to canary.
+      * drafter filtered, clustering not → crash rows inflate ``cluster_count``
+        / ``distinct_agents`` past the threshold, minting a candidate the
+        drafter then finds has no qualifying evidence; ``draft_patch`` raises,
+        ``run_once`` counts it ``errored`` and leaves it ``pending``, so the
+        same candidate re-errors every 6h forever.
+
+    ``command`` / ``exit_code`` are printed verbatim into the prompt
+    (_build_prompt), and a crash report is precisely the row where those
+    describe LoopSkill's tooling rather than the skill — contaminating them
+    would mislead the model about what failed.
+    """
     return (
         db.query(IncidentReport)
         .filter(
             IncidentReport.skill_id == skill_id,
             IncidentReport.error_signature == signature,
+            IncidentReport.skill_error_rows(),
         )
         .order_by(IncidentReport.occurred_at.desc())
         .limit(limit)
@@ -173,7 +234,15 @@ def draft_patch(
     version = _latest_version(db, candidate.skill_id)
     reports = _top_reports(db, candidate.skill_id, candidate.error_signature)
     if not reports:
-        raise ValueError("no incident reports for candidate")
+        # Phrasing keeps the pre-t_0111f6c4 "no incident reports" prefix so the
+        # existing raise-contract test still matches; the tail names the real
+        # reason, because after the provenance filter this fires when rows exist
+        # but none are skill errors — a bare "no incident reports" would send
+        # whoever reads the log looking for deleted data.
+        raise ValueError(
+            "no incident reports for candidate with skill-error provenance "
+            "(crash reports are not drafting evidence)"
+        )
     prompt = _build_prompt(skill, version, reports)
     content = llm_call(prompt)
     result = parse_draft(content)

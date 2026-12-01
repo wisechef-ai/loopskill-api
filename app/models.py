@@ -30,7 +30,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy import false as sa_false
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Uuid as UUID
 from sqlalchemy.orm import DeclarativeBase, relationship, validates
 
 
@@ -888,9 +888,41 @@ class IncidentReport(Base):
     Sanitized at the wire (regex audit on POST), normalized error_signature
     is sha256 of the top-5 stack frames. Indexed for clustering by signature
     and for per-skill recency.
+
+    PROVENANCE (t_a0607d92, 2026-11-16). This one table is the persistence
+    model for THREE writers carrying TWO different meanings:
+
+      * ``POST /api/feedback/incident`` (app/feedback_routes.py) — a **crash
+        report** from the auto-improve agent: the tooling itself crashed.
+        Nothing to do with a marketplace skill misbehaving.
+      * ``POST /api/v1/skill-error`` (app/skill_error_routes.py) and the MCP tool
+        ``loopskill_report_skill_error`` (app/mcp/tools/skill_error.py) — an
+        **agent reporting that a skill it ran misbehaved**. That is the population
+        the public transparency metric ``skill_error_rate_7d`` claims to measure
+        and that creators triage in their curator repo.
+
+    Before ``report_type`` these were physically indistinguishable at rest, so
+    the transparency endpoint counted the UNION under a skill-error name. The
+    conflation was never *observable* only because the metric had its own bug —
+    it filtered on a non-existent ``created_at`` (the timestamp column here is
+    ``occurred_at``) and a blanket ``except`` laundered the AttributeError into
+    0.0 for the metric's entire existence. Measured on prod 2026-11-16: 11 rows,
+    all 11 skill-error-shaped (``command``/``exit_code`` NULL, empty
+    ``env_fingerprint``, traces quoting installed skill versions from agents such
+    as ``mcp-tool`` and ``codex-skill-reporter``); zero crash reports have ever
+    been filed. So the defect was latent, not live — which is exactly why it is
+    fixed before the metric starts publishing numbers rather than after.
+
+    Classify at write time, in the server. Never accept ``report_type`` from a
+    client: whoever can relabel a crash report as a skill error can move a
+    public metric.
     """
 
     __tablename__ = "incident_reports"
+
+    #: Provenance vocabulary for :attr:`report_type`.
+    TYPE_INCIDENT = "incident"  # crash report — POST /api/feedback/incident
+    TYPE_SKILL_ERROR = "skill_error"  # POST /api/v1/skill-error + MCP report_skill_error
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
     skill_id = Column(UUID(as_uuid=True), ForeignKey("skills.id"), nullable=False, index=True)
@@ -901,6 +933,72 @@ class IncidentReport(Base):
     command = Column(Text, nullable=True)
     exit_code = Column(Integer, nullable=True)
     stack_trace_top = Column(Text, nullable=True)
+    # Which rail produced this row — see the class docstring. Assigned by the
+    # SERVER at each write site; never read from a client payload.
+    #
+    # NOT NULL with a server_default so pre-existing rows stay valid and a writer
+    # that forgets to classify lands on "incident" — the side that can only
+    # under-count the skill-error metric, never inflate it with crashes.
+    #
+    # The index is declared per spec, but be honest about what it buys: two
+    # distinct values over a table that has held 11 rows in 4.5 months. The
+    # planner will seq-scan this table for the foreseeable future; the index is
+    # for the day the curator-repo rails start querying by provenance at volume,
+    # not for today's transparency query.
+    report_type = Column(String(32), nullable=False, server_default=TYPE_INCIDENT, index=True)
+
+    @classmethod
+    def skill_error_rows(cls):
+        """SQLAlchemy predicate: rows proving *a marketplace skill* misbehaved.
+
+        THE canonical filter. Every reader of ``incident_reports`` that speaks or
+        writes about "skill errors" MUST apply this, and no reader should
+        hand-write ``report_type == ...`` — that is how three readers drifted
+        apart from the transparency metric after ``report_type`` landed
+        (t_0111f6c4, 2026-11-16).
+
+        Who wants it:
+
+          * ``app/transparency_routes.py`` — ``skill_error_rate_7d`` (public).
+          * ``app/crons/incident_clustering.py`` — a ``PatchCandidate`` is a
+            request to patch a *skill's source*, so only skill errors may seed
+            one. Clustering is keyed on ``error_signature`` = sha256 of the top-5
+            stack frames; a crash report's frames are LoopSkill's own tooling, so
+            a candidate seeded from one asks for a patch to the wrong codebase.
+          * ``app/crons/patch_drafter.py::_top_reports`` — feeds report text into
+            the drafting prompt. MUST match the clustering filter exactly: if the
+            two disagree, clustering can mint a candidate from skill-error rows
+            while the drafter pulls the three most-recent rows for that
+            ``(skill_id, signature)`` and finds only crash reports — or, filtered
+            the other way round, a candidate with no qualifying row raises every
+            6h forever, because ``run_once`` only counts it ``errored`` and leaves
+            it ``pending``.
+          * ``app/graph_extension.py::failed_after_edges`` — the public, no-auth
+            ``GET /api/graph/related`` ``failed_after`` edges.
+
+        Who does NOT: a reader that genuinely wants both populations counts the
+        union and says so out loud in its docstring. ``transparency_routes``
+        publishes the crash half explicitly as ``crash_report_count_7d`` rather
+        than folding it in, and is the reference implementation of that.
+
+        Fail direction, deliberately asymmetric and inherited from t_a0607d92:
+        equality against ``TYPE_SKILL_ERROR`` means any row that is not *provably*
+        a skill error — a backfill-inconclusive legacy row, or a future rail that
+        forgot to classify and inherited ``server_default=TYPE_INCIDENT`` — falls
+        to the crash side. Under-counting skill errors is survivable; letting a
+        crash masquerade as a skill error is not, because a skill-error rate is
+        read by people judging a creator's work.
+        """
+        return cls.report_type == cls.TYPE_SKILL_ERROR
+
+    # skill-error dispatch write-back. Both skill-error writers
+    # (app/mcp/tools/skill_error.py, app/skill_error_routes.py) hand the Feedback
+    # Dispatcher workflow `report.id` where `report` is an *IncidentReport*, and the
+    # workflow PATCHes the created issue's URL onto THAT row
+    # (app/internal_routes.py, table="incident"). NULL/"" = issue not linked yet,
+    # which is what the MCP tool's status="pending" contract reports.
+    issue_url = Column(Text, nullable=True)
+    feedback_status = Column(Text, default="pending", server_default="pending")
 
 
 class PatchCandidate(Base):
