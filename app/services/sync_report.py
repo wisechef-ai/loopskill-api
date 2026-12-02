@@ -218,6 +218,21 @@ def _stamp_member_liveness(db: Session, member: FleetMember, now: datetime) -> s
     return "refreshed"
 
 
+#: loop_runs fields the ingest slices or binds as text. A present, non-string
+#: value here (``tick_id: 12345``) used to raise TypeError on the slice and 500
+#: the whole batched cycle; #475 only closed the non-dict case.
+_LOOP_RUN_STR_FIELDS = ("tick_id", "loop_slug", "instance_key", "outcome", "provenance_id", "detail")
+
+
+def _has_non_str_field(lr: dict) -> bool:
+    """True when a string field is present but not a string (None is absent).
+
+    Such an entry is malformed: counted in the ack, never coerced into a fact,
+    because ``str(12345)`` would mint a tick identity the producer never sent.
+    """
+    return any(lr.get(k) is not None and not isinstance(lr.get(k), str) for k in _LOOP_RUN_STR_FIELDS)
+
+
 def _truncate(value: str | None, limit: int = MAX_FIELD_LEN) -> str | None:
     """Truncate a string to ``limit`` characters, preserving None."""
     if value is None:
@@ -310,7 +325,7 @@ def ingest_sync_report(
     # raise AttributeError, so one malformed element from a fleet agent turned a
     # whole batched telemetry cycle into a 500.
     for lr in loop_runs:
-        if not isinstance(lr, dict):
+        if not isinstance(lr, dict) or _has_non_str_field(lr):
             # Counted, not swallowed: an ack that silently drops entries is how
             # a producer starts believing it is reporting.
             malformed += 1
@@ -342,8 +357,8 @@ def ingest_sync_report(
         legacy_inserted += 1
 
     for lr in loop_runs:
-        if not isinstance(lr, dict):
-            continue
+        if not isinstance(lr, dict) or _has_non_str_field(lr):
+            continue  # already counted as malformed in the first pass
         tick_id = (lr.get("tick_id") or "")[:255]
         if not tick_id:
             continue
