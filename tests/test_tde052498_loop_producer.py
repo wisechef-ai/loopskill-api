@@ -574,6 +574,35 @@ class TestRegistryRouting:
         assert recorded["loop_runs_malformed"] == 3, "and the ack names them"
         assert len(_rows(db_session, member.id)) == 1
 
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"tick_id": 12345},
+            {"loop_slug": 7},
+            {"outcome": 1},
+            {"instance_key": ["a"]},
+            {"provenance_id": 99},
+            {"detail": {"nested": True}},
+            {"tick_id": "t-ok", "loop_slug": 3.5},
+        ],
+        ids=["tick_id", "loop_slug", "outcome", "instance_key", "provenance_id", "detail", "registry-slug"],
+    )
+    def test_a_non_string_field_does_not_500_the_cycle(self, db_session, bad):
+        """#475 closed the non-dict case only. The string fields are sliced
+        (``(x or "")[:N]``), so ``tick_id: 12345`` raised TypeError and killed
+        every other entry in the batch. A wrong-typed string field makes the
+        entry malformed: counted in the ack, never coerced into a fact."""
+        member, _ = _mk_member(db_session)
+        entry = {"loop_slug": "junk-loop", "outcome": "success", **bad}
+        recorded, _ = ingest_sync_report(
+            db_session,
+            member,
+            {"loop_runs": [entry, {"loop_slug": "ok-loop", "outcome": "success"}]},
+        )
+        assert recorded["loop_runs_malformed"] == 1, "the ack names the bad entry"
+        rows = _rows(db_session, member.id)
+        assert [r.loop_slug for r in rows] == ["ok-loop"], "the good entry still lands"
+
     def test_junk_integers_are_absent_not_zero(self, db_session):
         """attempt/epoch/seq are dedup axes. Coercing junk to 0 would collide
         them against a real attempt 0."""
