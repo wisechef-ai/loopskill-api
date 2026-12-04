@@ -376,7 +376,18 @@ reports **line-accurate** findings with `severity` and `category`, and it is
 tuned for precision over recall — it stays silent rather than guessing, so a
 finding is worth reading.
 
-Binary: `~/bin/ocr` (v1.12.0, Apache-2.0). `ocr --version` to confirm.
+**Binary: `~/bin/ocr` — call it by absolute path.** Verified on wisechef-agents
+2026-11-16: `open-code-review v1.13.10 (7e5ce06) linux/amd64`, sha256
+`8a0cbf6dfaa1d8681ad3d854971623e34b3f51c4585d2c4ae352f1ff5eee5cb8`, which equals
+`sha256sum.txt` in the upstream v1.13.10 release for `opencodereview-linux-amd64`
+(file size matches the release asset too). Do not trust a version number quoted
+here — `ocr --version` is free.
+
+A bare `ocr` resolving, or not resolving, is **not evidence about installation**:
+`~/bin` joins `PATH` only via `~/.profile`, so a login shell finds `ocr` while a
+clean-env exec (`env -i`, cron, some agent harnesses) does not. That is exactly
+how this gate came to be reported "absent" on a host that had it installed.
+Invoke `~/bin/ocr`, or better `scripts/ocr-gate.sh` — never a bare `ocr`.
 
 ### Default: delegate mode (no LLM endpoint, no cost, always available)
 
@@ -390,9 +401,34 @@ ocr delegate rule <file> [<file>...]        # the resolved rule set for those fi
 
 Then read the diff and apply those rules yourself. This path needs **no API
 key, no provider, no credits** — it is the fleet default and it cannot be
-blocked by an exhausted quota.
+blocked by an exhausted quota. Measured, not assumed (2026-11-16): with `HOME`
+pointed at an empty directory and every `*_API_KEY` / `ANTHROPIC_*` / `OCR_LLM_*`
+variable unset, `~/bin/ocr delegate preview -c 740f4f8 --format json` exits 0 and
+returns the real file set. There is no provider dependency on this path to fail.
 
-### Full mode (when a funded endpoint is configured)
+**Read `excluded_files`, not just the count.** `preview` drops files by policy and
+says so only in `excluded_files[].exclude_reason`:
+
+| reason | drops | consequence |
+|---|---|---|
+| `unsupported_ext` | `.md`, `.json`, … | a docs-only diff reports `reviewable_count: 0` — indistinguishable from "nothing to review" |
+| `default_path` | `tests/**` | the files carrying the change's assertions are never reviewed |
+
+On PR #474 (`740f4f8`) that was 3 of 10 files and **781 of 1,108 inserted lines
+(70%)** — including both new test files (326 + 453 lines), one of them the
+structural backstop pinning server-assigned provenance. A gate that reports
+`reviewable_count: 7` while dropping the tests manufactures assurance. Named
+explicitly, those files *are* reviewable — verified against v1.13.10:
+
+```bash
+~/bin/ocr delegate rule --from main tests/test_t1116_transparency_provenance.py
+```
+
+`scripts/ocr-gate.sh` prints every exclusion with its reason, quantifies the
+dropped lines, hands back that exact command, and exits non-zero rather than
+passing a diff it could not review.
+
+### Full mode: nothing is configured on this host (measured 2026-11-16)
 
 ```bash
 ocr review --audience agent --background "<why this change exists>"   # workspace
@@ -406,16 +442,40 @@ the change is *for*. Always pass `--audience agent` (summary only, no progress
 UI). For big diffs write to a file (`--output /tmp/ocr.txt`) and read it whole;
 piping through `head`/`tail` silently drops earlier findings.
 
-### Provider state (verify before trusting, do not assume)
+**On wisechef-agents today, `ocr review` cannot run.** There is no
+`~/.opencodereview/config.json` and no `OCR_LLM_*` in the environment, so it
+fails closed with `Error: resolve LLM endpoint: no valid LLM endpoint configured;
+one of OCR_LLM_URL/OCR_LLM_TOKEN/OCR_LLM_MODEL, ~/.opencodereview/config.json, or
+ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN/ANTHROPIC_MODEL must be set`. (An earlier
+revision of this file pointed at `~/.config/opencodereview/`, a directory that has
+never existed; the path above is the one the binary itself names.) Delegate mode
+above is unaffected — that is the point of it.
 
-Configured provider lives in `~/.config/opencodereview/`. `ocr llm test` is the
-one-second truth check — run it before blaming the tool.
+The free local lane is real and reachable. Wire it per invocation rather than
+writing shared host state:
 
-| lane | status |
-|---|---|
-| `qwen-local` (`http://100.106.27.136:8000/v1`, qwen3.8-27b-heretic) | free + unlimited, **slow** on large diffs — current default |
-| `z-ai-coding` (glm-5.1) | weekly cap exhausted, resets 2026-09-15 10:00 |
-| `openrouter` / `openai` | credit exhausted (HTTP 402 / `credit_balance_exhausted`) |
+```bash
+OCR_LLM_URL=http://100.106.27.136:8000 \
+OCR_LLM_MODEL=qwen3.8-27b-heretic \
+OCR_LLM_TOKEN=dummy ~/bin/ocr llm test
+# ✓ Connection test successful   ✓ Tool-call round trip verified
+```
+
+Two traps, both measured the same day:
+
+- `OCR_LLM_URL` takes the **base URL without `/v1`**. Pass `…/v1` and the client
+  POSTs `/v1/v1/messages` and gets `404 Not Found`.
+- The vLLM router **ignores the model you ask for**: requesting
+  `qwen3.8-27b-heretic` answers as `qwen3.8-flash-next`, in `llm test` and in a
+  raw `/v1/chat/completions` call alike. Never claim a specific model reviewed
+  your diff.
+
+Do not restore a dated provider table here. A table asserting quota state goes
+stale within a week and then reads as standing truth — this file carried
+"`z-ai-coding` weekly cap exhausted, resets 2026-09-15 10:00" for two months
+after that date passed, and `openrouter`/`openai` as exhausted with no config on
+the host to make either claim checkable. `~/bin/ocr llm test` is one second and
+falsifiable; run it, report what it said, date the report in the PR.
 
 A `402`/`429` from `ocr review` is a **billing** fact, not a broken tool — fall
 back to `ocr delegate`, never skip the review.
@@ -430,3 +490,8 @@ back to `ocr delegate`, never skip the review.
    `ocr delegate` — do not commit unreviewed.
 4. **This does not replace CI, tests, or human review.** It is the cheapest gate
    in the chain and it runs first, before the expensive ones have to.
+5. **A zero is a claim, not a pass.** `reviewable_count: 0` means the tool was
+   shown nothing reviewable — read `excluded_files` before calling any `ocr` run
+   a completed review. When you deliberately proceed past an exclusion
+   (`OCR_GATE_ACK="…"`), put the reason in the PR body where the next reader can
+   grep it.
