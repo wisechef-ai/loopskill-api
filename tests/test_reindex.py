@@ -298,18 +298,41 @@ def test_admin_reindex_all_no_regression(client_fixture):
     )
 
 
-def test_publish_201_response_under_500ms(client_fixture):
-    """Publish response time must stay under 500ms (BM25 is fast)."""
+# Loose wall-clock backstop only. The old hard 500ms assert failed main CI at
+# 994ms on a loaded shared runner (run 47194626885) with no code regression.
+# The real guard is the structural embedding spy below; this ceiling only
+# catches order-of-magnitude blowups (e.g. a model load on the request path).
+PUBLISH_WALL_CLOCK_CEILING_MS = 3000
+
+
+def test_publish_201_does_no_embedding_work_and_stays_fast(client_fixture):
+    """Publish must not compute embeddings on the request path (BM25 only).
+
+    Every embedding, wherever ``embed_text``/``embed_skill`` is imported from,
+    resolves the model through ``app.embeddings._get_model``. Spying on it is
+    load-independent: it fails on the regression this test exists for
+    (embedding work added to publish), not on a slow runner.
+    """
+    import app.embeddings as embeddings
+
     client, db = client_fixture
 
-    start = time.monotonic()
-    resp = _publish_canary(client, title="perf-test-canary", version="2.0.0", db=db)
-    elapsed_ms = (time.monotonic() - start) * 1000
+    with patch.object(
+        embeddings, "_get_model", wraps=embeddings._get_model
+    ) as model_spy:
+        start = time.monotonic()
+        resp = _publish_canary(client, title="perf-test-canary", version="2.0.0", db=db)
+        elapsed_ms = (time.monotonic() - start) * 1000
 
     assert resp.status_code == 201, f"publish failed: {resp.text}"
-    assert elapsed_ms < 500, (
-        f"Publish took {elapsed_ms:.1f}ms — must be under 500ms. "
-        f"This guards against accidentally adding async/embedding work."
+    assert model_spy.call_count == 0, (
+        f"publish computed {model_spy.call_count} embedding(s) on the request "
+        f"path; keep publish BM25-only and move embedding work off it."
+    )
+    assert elapsed_ms < PUBLISH_WALL_CLOCK_CEILING_MS, (
+        f"Publish took {elapsed_ms:.1f}ms, over the "
+        f"{PUBLISH_WALL_CLOCK_CEILING_MS}ms backstop. Look for heavy work "
+        f"(model load, network call) added to the publish path."
     )
 
     # Log performance for PR body
