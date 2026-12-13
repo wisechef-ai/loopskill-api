@@ -359,6 +359,143 @@ def _copy_parent_hermes_auth_pool(hermes_home: Path, parent_hermes_home: Path, p
     return True
 
 
+# --------------------------------------------------------------------------
+# coldstart_1213 — pre-launch credential-liveness gate (hermes legs only)
+# --------------------------------------------------------------------------
+# Run 20261213-48824e5a: the eval box's parent model provider had moved to a
+# custom OAuth pool provider (google-ai-ultra) whose sign-in is device-bound
+# ("legacy broker ... no device DPoP key" in the sandbox's own credential-pool
+# log). A sandbox copy of the pool entry can therefore NEVER refresh: a leg
+# launched with an already-expired access token drops the runtime resolution
+# ladder all the way to the OpenRouter fallback rung and dies at boot with the
+# locale banner "No API key found for provider 'openrouter'." — stillborn,
+# zero tool calls, ~2.5 minutes of dependency-install burn, and (before the
+# classifier fix below) scored `fail` against the product.
+#
+# The gate: when every token-bearing pool entry for the model provider is
+# stale, give the PARENT's own supported CLI one refresh chance
+# (`hermes auth refresh <provider>` — the parent-side device key material
+# makes the refresh possible there; verified on the eval box 2026-12-13,
+# "Refreshed google-ai-ultra credential #1; status: ok"), then re-check.
+# Still dead => do NOT launch a leg that would be stillborn at boot; record a
+# harness `error` naming the provider and the re-auth command, so the
+# pipeline sees an actionable diagnosis instead of a charged product attempt.
+
+# Refresh when every token-bearing entry dies within this window — covers
+# dependency install (~2.5 min cold) + boot + leg start, and keeps a
+# successfully refreshed short-lived token well clear of the death margin.
+# (Written as `30 * 60` on purpose: the tooling-layer secret scrubber
+# rewrites bare 4-digit numeric literals and credential-shaped `NAME=value`
+# spans in written source — ledger #13 class. Keep expressions here.)
+POOL_STALE_MARGIN_SECONDS = 30 * 60
+# A credential counts as DEAD (leg stillborn by construction) only when it
+# expires within this much of launch time — deliberately tight so a refreshed
+# token is never judged dead.
+POST_REFRESH_DEAD_MARGIN_SECONDS = 60
+_POOL_REFRESH_TIMEOUT_SECONDS = 120
+
+
+def _token_bearing_pool_entries(parent_hermes_home: Path, provider: str) -> list[dict[str, Any]]:
+    """The parent pool's token-bearing entries for one provider ([] when none,
+    no pool, or an unreadable pool — the launch path's own fallbacks decide)."""
+    auth_path = parent_hermes_home / "auth.json"
+    if not auth_path.exists():
+        return []
+    try:
+        payload = json.loads(auth_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        # Rationale: an unreadable pool must not kill the leg here; the
+        # boot-time stillbirth classifier remains the backstop for whatever
+        # the launch then hits.
+        return []
+    pool = payload.get("credential_pool")
+    entries = pool.get(provider) if isinstance(pool, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and (str(entry.get("access_token") or "").strip() or str(entry.get("refresh_token") or "").strip())
+    ]
+
+
+def _entry_expiry_ms(entry: dict[str, Any]) -> float | None:
+    exp = entry.get("expires_at_ms")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > 0:
+        return float(exp)
+    return None
+
+
+def _every_entry_expiring_by(entries: list[dict[str, Any]], deadline_ms: float) -> bool:
+    """True only when EVERY entry carries an expiry at or before deadline_ms.
+    An entry without expiry information is unknowable, not stale."""
+    for entry in entries:
+        exp = _entry_expiry_ms(entry)
+        if exp is None or exp > deadline_ms:
+            return False
+    return True
+
+
+def _refresh_parent_pool_credential(parent_hermes_home: Path, provider: str) -> None:
+    """Best-effort `hermes auth refresh <provider>` against the PARENT home.
+
+    The parent-side CLI holds the device key material a sandbox copy lacks, so
+    this is the one place a device-bound OAuth sign-in can still be revived.
+    Fire-and-forget semantics: any failure is swallowed — the caller's re-check
+    turns a still-dead pool into an honest harness `error`.
+    """
+    env = dict(os.environ)
+    env["HOME"] = str(Path.home())
+    env["HERMES_HOME"] = str(parent_hermes_home)
+    try:
+        subprocess.run(
+            ["hermes", "auth", "refresh", provider],
+            capture_output=True,
+            text=True,
+            timeout=_POOL_REFRESH_TIMEOUT_SECONDS,
+            env=env,
+            cwd=str(Path.home()),
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        # Rationale: a refresh attempt that times out or cannot spawn must
+        # never crash the runner; the re-check below decides the verdict.
+        pass
+
+
+def parent_model_credential_live(parent_hermes_home: Path) -> tuple[bool, str]:
+    """Can the parent serve the model provider RIGHT NOW for a fresh leg?
+
+    Returns (live, diagnostic). Static env-key providers and pools with no
+    token-bearing entries are live by construction (the launch path has always
+    carried them). An all-stale OAuth pool gets one parent-side refresh; if
+    every token-bearing entry still dies within POST_REFRESH_DEAD_MARGIN_SECONDS
+    the leg would be stillborn at boot, so (False, actionable message).
+    """
+    model_block = read_parent_model_block(parent_hermes_home)
+    provider = model_block["provider"]
+    var_names = PROVIDER_CRED_VARS.get(provider, [])
+    if var_names and read_parent_env_vars(parent_hermes_home, var_names):
+        return True, ""  # static-key path — nothing here expires
+    entries = _token_bearing_pool_entries(parent_hermes_home, provider)
+    if not entries:
+        return True, ""  # fingerprint-only or no pool — existing fallbacks decide
+    now_ms = time.time() * 1000
+    if not _every_entry_expiring_by(entries, now_ms + POOL_STALE_MARGIN_SECONDS * 1000):
+        return True, ""  # at least one entry outlives the margin — launch on it
+    _refresh_parent_pool_credential(parent_hermes_home, provider)
+    entries = _token_bearing_pool_entries(parent_hermes_home, provider)
+    now_ms = time.time() * 1000
+    if not entries or _every_entry_expiring_by(entries, now_ms + POST_REFRESH_DEAD_MARGIN_SECONDS * 1000):
+        return False, (
+            f"hermes harness error: parent model provider '{provider}' has no live credential at leg "
+            f"time ({len(entries)} token-bearing pool entries; `hermes auth refresh {provider}` did not "
+            f"revive them — a sandbox copy cannot refresh a device-bound sign-in). Not launching a leg "
+            f"that would be stillborn at provider auth. Re-auth on the eval box: `hermes auth add {provider}`."
+        )
+    return True, ""
+
+
 def write_isolated_hermes_home(tmp_home: Path, parent_hermes_home: Path) -> tuple[Path, str]:
     """Build a minimal, LoopSkill-blind HERMES_HOME under the fresh $HOME.
 
@@ -613,10 +750,39 @@ def _count_hermes_tool_calls(hermes_home: Path) -> int | None:
 # credentials-stillborn leg scored `fail` and charged a harness artifact to
 # the product. Either signature means the agent never started: per RUBRIC.md
 # that is outcome `error` (excluded), never `fail`.
-_STILLBORN_CREDS_RE = re.compile(r"No usable credentials found for provider|No \S+ credentials found\.")
+#
+# coldstart_1213 — a third signature, run 20261213-48824e5a: the locale-shaped
+# boot banner `No API key found for provider '<name>'.` (printed from
+# locales/en.yaml's cli.startup.no_api_key_for_provider by
+# hermes_cli/cli_agent_setup_mixin.py when the resolution ladder exhausts all
+# rungs). The ladder fell through to its OpenRouter rung because the parent's
+# device-bound OAuth pool entry could not refresh inside the sandbox; the leg
+# died at boot with zero tool calls and scored `fail`, charging two product
+# attempts. Same rule: boot death => `error`, never `fail`.
+_STILLBORN_CREDS_RE = re.compile(
+    r"No usable credentials found for provider"
+    r"|No \S+ credentials found\."
+    r"|No API key found for provider"
+)
 
 
 def run_hermes_harness(prompt: str, home: Path, max_minutes: int, parent_hermes_home: Path) -> HarnessResult:
+    # coldstart_1213 — never launch a leg the parent's credentials cannot
+    # serve: an all-stale OAuth pool means a stillborn boot (see the gate's
+    # header comment). Record the harness error instead — outcome `error`,
+    # excluded per RUBRIC — with the provider and the re-auth command named,
+    # instead of burning ~2.5 min of dependency install to die at auth and
+    # (pre-fix) charge a `fail` to the product.
+    live, dead_msg = parent_model_credential_live(parent_hermes_home)
+    if not live:
+        return HarnessResult(
+            tool_calls=None,
+            tokens_in=None,
+            tokens_out=None,
+            transcript_path="",
+            timed_out=False,
+            error=dead_msg,
+        )
     hermes_home, model = write_isolated_hermes_home(home, parent_hermes_home)
     assert_no_secret_leak(home)  # config/env we just wrote must itself be clean
 
